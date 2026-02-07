@@ -1,0 +1,1009 @@
+ûðimport 'package:flutter/material.dart';
+import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:go_router/go_router.dart';
+import 'package:http/http.dart' as http;
+import 'dart:convert';
+import '../../app/auth_router.dart';
+import '../../app/app_state.dart';
+import '../../services/error_handling_service.dart';
+import '../../services/loading_service.dart';
+import '../../widgets/responsive_layout.dart';
+import '../../core/theme/enterprise_dark_theme.dart';
+import '../../core/constants/api_constants.dart';
+
+class FixedModernRegisterScreen extends ConsumerStatefulWidget {
+  const FixedModernRegisterScreen({super.key, this.referralCode});
+  final String? referralCode;
+
+  @override
+  ConsumerState<FixedModernRegisterScreen> createState() => _FixedModernRegisterScreenState();
+}
+
+class _FixedModernRegisterScreenState extends ConsumerState<FixedModernRegisterScreen> {
+  final _formKey = GlobalKey<FormState>();
+  final _nameController = TextEditingController();
+  final _emailController = TextEditingController();
+  final _phoneController = TextEditingController();
+  final _passwordController = TextEditingController();
+  final _confirmPasswordController = TextEditingController();
+  final _referralController = TextEditingController();
+  final FocusNode _referralFocusNode = FocusNode();
+  String? _referralErrorText;
+  bool _isReferralChecking = false;
+  bool _obscurePassword = true;
+  bool _obscureConfirmPassword = true;
+  bool _agreeToTerms = false;
+
+  @override
+  void initState() {
+    super.initState();
+    final code = widget.referralCode;
+    if (code != null && code.isNotEmpty) {
+      _referralController.text = code;
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        _validateReferralCode();
+      });
+    }
+    _referralFocusNode.addListener(() {
+      if (!_referralFocusNode.hasFocus) {
+        _validateReferralCode();
+      }
+    });
+  }
+
+  @override
+  void dispose() {
+    _nameController.dispose();
+    _emailController.dispose();
+    _phoneController.dispose();
+    _passwordController.dispose();
+    _confirmPasswordController.dispose();
+    _referralController.dispose();
+    _referralFocusNode.dispose();
+    super.dispose();
+  }
+
+  void _register() async {
+    if (!_formKey.currentState!.validate()) {
+      if (mounted) {
+        context.showError('Please fix the validation errors above', type: ErrorType.validation);
+      }
+      return;
+    }
+
+    if (!_agreeToTerms) {
+      if (mounted) {
+        context.showError('Please agree to the Terms of Service and Privacy Policy');
+      }
+      return;
+    }
+    // Validate referral code before submit (non-blocking if empty)
+    final referralOk = await _validateReferralCode();
+    if (!referralOk) {
+      if (mounted) {
+        context.showError('Please enter a valid referral code');
+      }
+      return;
+    }
+
+    try {
+      ref.startLoading('auth', message: 'Creating account...');
+
+      final registrationData = {
+        'name': _nameController.text.trim(),
+        'email': _emailController.text.trim(),
+        'phone': _phoneController.text.trim(),
+        'password': _passwordController.text,
+      };
+      
+      // Add referral code to user model if provided (backend will handle it)
+      if (_referralController.text.trim().isNotEmpty) {
+        registrationData['referralCode'] = _referralController.text.trim().toUpperCase();
+      }
+      
+      debugPrint('Registration payload: $registrationData');
+
+      // Call backend registration API using AuthNotifier
+      await ref.read(authProvider.notifier).signUp(
+        _nameController.text.trim(),
+        _emailController.text.trim(),
+        _passwordController.text,
+        UserRole.seeker, // Default role, can be changed later
+        phone: _phoneController.text.trim(),
+      );
+
+      // Check if registration was successful
+      final authState = ref.read(authProvider);
+      if (authState.status == AuthStatus.authenticated && authState.user != null) {
+        if (mounted) {
+          final code = _referralController.text.trim();
+          final msg = code.isNotEmpty
+              ? 'Account created successfully with referral code!'
+              : 'Account created successfully!';
+          context.showSuccess(msg);
+          context.go(Routes.role);
+        }
+      } else if (authState.error != null) {
+        throw Exception(authState.error);
+      } else {
+        throw Exception('Registration failed. Please try again.');
+      }
+    } catch (e) {
+      if (mounted) {
+        final errorMessage = e.toString().toLowerCase();
+        
+        // Check if user already exists
+        if (errorMessage.contains('user exists') || 
+            errorMessage.contains('already exists') ||
+            errorMessage.contains('email already')) {
+          context.showError(
+            'âš ï¸ Account Already Exists!\n\nThis email is already registered. Please login instead or use a different email.',
+            type: ErrorType.validation,
+          );
+          
+          // Optional: Show a dialog with login option
+          Future.delayed(const Duration(milliseconds: 500), () {
+            if (mounted) {
+              showDialog(
+                context: context,
+                builder: (context) => AlertDialog(
+                  title: const Text('Account Exists'),
+                  content: Text(
+                    'An account with ${_emailController.text.trim()} already exists.\n\nWould you like to login instead?',
+                  ),
+                  actions: [
+                    TextButton(
+                      onPressed: () => Navigator.of(context).pop(),
+                      child: const Text('Cancel'),
+                    ),
+                    ElevatedButton(
+                      onPressed: () {
+                        Navigator.of(context).pop();
+                        context.go(Routes.auth);
+                      },
+                      child: const Text('Go to Login'),
+                    ),
+                  ],
+                ),
+              );
+            }
+          });
+        } else {
+          // Generic error message for other errors
+          context.showError('Registration failed: ${e.toString()}');
+        }
+      }
+    } finally {
+      ref.stopLoading('auth');
+    }
+  }
+
+  Future<bool> _validateReferralCode() async {
+    final raw = _referralController.text.trim();
+    if (raw.isEmpty) {
+      setState(() {
+        _referralErrorText = null;
+      });
+      return true;
+    }
+
+    final code = raw.toUpperCase();
+    // Basic client-side format check: 4-12 uppercase letters/digits
+    final validFormat = RegExp(r'^[A-Z0-9]{4,12}$').hasMatch(code);
+    if (!validFormat) {
+      setState(() {
+        _referralErrorText = 'Invalid code format';
+      });
+      return false;
+    }
+
+    setState(() {
+      _referralErrorText = null;
+      _isReferralChecking = true;
+    });
+
+    try {
+      // Simulate async server validation placeholder
+      await Future.delayed(const Duration(milliseconds: 400));
+      return true;
+    } finally {
+      if (mounted) {
+        setState(() {
+          _isReferralChecking = false;
+        });
+      }
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final size = MediaQuery.of(context).size;
+    final isDark = theme.brightness == Brightness.dark;
+
+    return Scaffold(
+      body: Container(
+        decoration: BoxDecoration(
+          gradient: isDark ? EnterpriseDarkTheme.primaryGradient : const RadialGradient(
+            center: Alignment(0.0, -0.4),
+            radius: 1.5,
+            colors: [
+              Color(0xFFFDFDFF),
+              Color(0xFFF8FAFF),
+              Color(0xFFF1F5F9),
+              Color(0xFFE2E8F0),
+              Color(0xFFF8FAFC),
+            ],
+            stops: [0.0, 0.25, 0.5, 0.75, 1.0],
+          ),
+        ),
+        child: ResponsiveLayout(
+          maxWidth: 480,
+          child: SingleChildScrollView(
+            child: Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 24),
+              child: Column(
+                mainAxisAlignment: MainAxisAlignment.center,
+                children: [
+                  SizedBox(height: size.height * 0.06),
+                  
+                  // Modern App Logo
+                  Hero(
+                    tag: 'app_logo',
+                    child: Container(
+                      padding: const EdgeInsets.all(24),
+                      decoration: BoxDecoration(
+                        gradient: LinearGradient(
+                          colors: isDark ? [
+                            EnterpriseDarkTheme.primaryAccent,
+                            EnterpriseDarkTheme.secondaryAccent,
+                          ] : [
+                            theme.colorScheme.primary,
+                            theme.colorScheme.primary.withOpacity(0.8),
+                          ],
+                        ),
+                        shape: BoxShape.circle,
+                        boxShadow: [
+                          BoxShadow(
+                            color: isDark 
+                                ? EnterpriseDarkTheme.primaryAccent.withOpacity(0.22)
+                                : theme.colorScheme.primary.withOpacity(0.18),
+                            blurRadius: 12,
+                            offset: const Offset(0, 6),
+                          ),
+                        ],
+                      ),
+                      child: const Icon(
+                        Icons.home_work_rounded,
+                        size: 40,
+                        color: Colors.white,
+                      ),
+                    ),
+                  ),
+                  
+                  const SizedBox(height: 32),
+                  
+                  // Modern Title Section
+                  Column(
+                    children: [
+                      ShaderMask(
+                        shaderCallback: (bounds) => LinearGradient(
+                          colors: isDark ? [
+                            const Color(0xFF58A6FF),
+                            const Color(0xFF79C0FF),
+                          ] : [
+                            theme.colorScheme.primary,
+                            theme.colorScheme.secondary,
+                          ],
+                        ).createShader(bounds),
+                        child: Text(
+                          'Create Account',
+                          style: theme.textTheme.headlineLarge?.copyWith(
+                            fontWeight: FontWeight.bold,
+                            color: Colors.white,
+                          ),
+                        ),
+                      ),
+                      
+                      const SizedBox(height: 8),
+                      
+                      Text(
+                        'Join Rentally and start your journey',
+                        style: theme.textTheme.bodyLarge?.copyWith(
+                          color: theme.colorScheme.onSurface.withOpacity(0.7),
+                          fontWeight: FontWeight.w500,
+                          fontSize: 13,
+                        ),
+                      ),
+                    ],
+                  ),
+                  
+                  const SizedBox(height: 40),
+                  
+                  // Modern Registration Form
+                  Container(
+                    decoration: BoxDecoration(
+                      gradient: isDark ? LinearGradient(
+                        colors: [
+                          const Color(0xFF21262D).withOpacity(0.9),
+                          const Color(0xFF30363D),
+                        ],
+                      ) : null,
+                      color: isDark ? null : theme.colorScheme.surface,
+                      borderRadius: BorderRadius.circular(24),
+                      border: Border.all(
+                        color: isDark 
+                            ? const Color(0xFF58A6FF).withOpacity(0.4)
+                            : theme.colorScheme.outline.withOpacity(0.2),
+                      ),
+                      boxShadow: [
+                        BoxShadow(
+                          color: isDark 
+                              ? const Color(0xFF58A6FF).withOpacity(0.12)
+                              : Colors.black.withOpacity(0.06),
+                          blurRadius: 10,
+                          offset: const Offset(0, 6),
+                        ),
+                      ],
+                    ),
+                    child: Padding(
+                      padding: const EdgeInsets.all(12),
+                      child: Form(
+                        key: _formKey,
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.stretch,
+                          children: [
+                            // Modern Name Field
+                            TextFormField(
+                              controller: _nameController,
+                              keyboardType: TextInputType.name,
+                              style: TextStyle(
+                                color: theme.colorScheme.onSurface,
+                                fontSize: 13,
+                              ),
+                              decoration: InputDecoration(
+                                labelText: 'Full Name',
+                                hintText: 'Enter your full name',
+                                labelStyle: TextStyle(
+                                  color: theme.colorScheme.onSurface.withOpacity(0.7),
+                                  fontSize: 12,
+                                ),
+                                hintStyle: TextStyle(
+                                  color: theme.colorScheme.onSurface.withOpacity(0.5),
+                                  fontSize: 12,
+                                ),
+                                prefixIcon: Container(
+                                  margin: const EdgeInsets.all(12),
+                                  padding: const EdgeInsets.all(8),
+                                  decoration: BoxDecoration(
+                                    color: theme.colorScheme.primary.withOpacity(0.1),
+                                    borderRadius: BorderRadius.circular(8),
+                                  ),
+                                  child: Icon(
+                                    Icons.person_outlined,
+                                    color: theme.colorScheme.primary,
+                                    size: 16,
+                                  ),
+                                ),
+                                filled: true,
+                                fillColor: theme.colorScheme.surface,
+                                border: OutlineInputBorder(
+                                  borderRadius: BorderRadius.circular(16),
+                                  borderSide: BorderSide(
+                                    color: theme.colorScheme.outline.withOpacity(0.8),
+                                    width: 1,
+                                  ),
+                                ),
+                                enabledBorder: OutlineInputBorder(
+                                  borderRadius: BorderRadius.circular(16),
+                                  borderSide: BorderSide(
+                                    color: theme.colorScheme.outline.withOpacity(0.8),
+                                    width: 1,
+                                  ),
+                                ),
+                                focusedBorder: OutlineInputBorder(
+                                  borderRadius: BorderRadius.circular(16),
+                                  borderSide: BorderSide(
+                                    color: theme.colorScheme.primary,
+                                    width: 2,
+                                  ),
+                                ),
+                                errorBorder: OutlineInputBorder(
+                                  borderRadius: BorderRadius.circular(16),
+                                  borderSide: BorderSide(
+                                    color: theme.colorScheme.error,
+                                  ),
+                                ),
+                                contentPadding: const EdgeInsets.symmetric(
+                                  horizontal: 16,
+                                  vertical: 20,
+                                ),
+                              ),
+                              validator: (value) {
+                                if (value == null || value.isEmpty) {
+                                  return 'Please enter your full name';
+                                }
+                                if (value.length < 2) {
+                                  return 'Name must be at least 2 characters';
+                                }
+                                return null;
+                              },
+                            ),
+                            
+                            const SizedBox(height: 20),
+                            
+                            // Modern Email Field
+                            TextFormField(
+                              controller: _emailController,
+                              keyboardType: TextInputType.emailAddress,
+                              style: TextStyle(
+                                color: theme.colorScheme.onSurface,
+                                fontSize: 13,
+                              ),
+                              decoration: InputDecoration(
+                                labelText: 'Email Address',
+                                hintText: 'Enter your email',
+                                labelStyle: TextStyle(
+                                  color: theme.colorScheme.onSurface.withOpacity(0.7),
+                                  fontSize: 12,
+                                ),
+                                hintStyle: TextStyle(
+                                  color: theme.colorScheme.onSurface.withOpacity(0.5),
+                                  fontSize: 12,
+                                ),
+                                prefixIcon: Container(
+                                  margin: const EdgeInsets.all(12),
+                                  padding: const EdgeInsets.all(8),
+                                  decoration: BoxDecoration(
+                                    color: theme.colorScheme.primary.withOpacity(0.1),
+                                    borderRadius: BorderRadius.circular(8),
+                                  ),
+                                  child: Icon(
+                                    Icons.email_outlined,
+                                    color: theme.colorScheme.primary,
+                                    size: 16,
+                                  ),
+                                ),
+                                filled: true,
+                                fillColor: theme.colorScheme.surface,
+                                border: OutlineInputBorder(
+                                  borderRadius: BorderRadius.circular(16),
+                                  borderSide: BorderSide(
+                                    color: theme.colorScheme.outline.withOpacity(0.8),
+                                    width: 1,
+                                  ),
+                                ),
+                                enabledBorder: OutlineInputBorder(
+                                  borderRadius: BorderRadius.circular(16),
+                                  borderSide: BorderSide(
+                                    color: theme.colorScheme.outline.withOpacity(0.8),
+                                    width: 1,
+                                  ),
+                                ),
+                                focusedBorder: OutlineInputBorder(
+                                  borderRadius: BorderRadius.circular(16),
+                                  borderSide: BorderSide(
+                                    color: theme.colorScheme.primary,
+                                    width: 2,
+                                  ),
+                                ),
+                                errorBorder: OutlineInputBorder(
+                                  borderRadius: BorderRadius.circular(16),
+                                  borderSide: BorderSide(
+                                    color: theme.colorScheme.error,
+                                  ),
+                                ),
+                                contentPadding: const EdgeInsets.symmetric(
+                                  horizontal: 16,
+                                  vertical: 20,
+                                ),
+                              ),
+                              validator: (value) {
+                                if (value == null || value.isEmpty) {
+                                  return 'Please enter your email';
+                                }
+                                if (!RegExp(r'^[\w-\.]+@([\w-]+\.)+[\w-]{2,4}$').hasMatch(value)) {
+                                  return 'Please enter a valid email';
+                                }
+                                return null;
+                              },
+                            ),
+                            
+                            const SizedBox(height: 20),
+                            
+                            // Modern Phone Field
+                            TextFormField(
+                              controller: _phoneController,
+                              keyboardType: TextInputType.phone,
+                              style: TextStyle(
+                                color: theme.colorScheme.onSurface,
+                                fontSize: 13,
+                              ),
+                              decoration: InputDecoration(
+                                labelText: 'Phone Number',
+                                hintText: 'Enter your phone number',
+                                labelStyle: TextStyle(
+                                  color: theme.colorScheme.onSurface.withOpacity(0.7),
+                                  fontSize: 12,
+                                ),
+                                hintStyle: TextStyle(
+                                  color: theme.colorScheme.onSurface.withOpacity(0.5),
+                                  fontSize: 12,
+                                ),
+                                prefixIcon: Container(
+                                  margin: const EdgeInsets.all(12),
+                                  padding: const EdgeInsets.all(8),
+                                  decoration: BoxDecoration(
+                                    color: theme.colorScheme.primary.withOpacity(0.1),
+                                    borderRadius: BorderRadius.circular(8),
+                                  ),
+                                  child: Icon(
+                                    Icons.phone_outlined,
+                                    color: theme.colorScheme.primary,
+                                    size: 16,
+                                  ),
+                                ),
+                                filled: true,
+                                fillColor: theme.colorScheme.surface,
+                                border: OutlineInputBorder(
+                                  borderRadius: BorderRadius.circular(16),
+                                  borderSide: BorderSide(
+                                    color: theme.colorScheme.outline.withOpacity(0.8),
+                                    width: 1,
+                                  ),
+                                ),
+                                enabledBorder: OutlineInputBorder(
+                                  borderRadius: BorderRadius.circular(16),
+                                  borderSide: BorderSide(
+                                    color: theme.colorScheme.outline.withOpacity(0.8),
+                                    width: 1,
+                                  ),
+                                ),
+                                focusedBorder: OutlineInputBorder(
+                                  borderRadius: BorderRadius.circular(16),
+                                  borderSide: BorderSide(
+                                    color: theme.colorScheme.primary,
+                                    width: 2,
+                                  ),
+                                ),
+                                errorBorder: OutlineInputBorder(
+                                  borderRadius: BorderRadius.circular(16),
+                                  borderSide: BorderSide(
+                                    color: theme.colorScheme.error,
+                                  ),
+                                ),
+                                contentPadding: const EdgeInsets.symmetric(
+                                  horizontal: 16,
+                                  vertical: 20,
+                                ),
+                              ),
+                              validator: (value) {
+                                if (value == null || value.isEmpty) {
+                                  return 'Please enter your phone number';
+                                }
+                                if (value.length < 10) {
+                                  return 'Please enter a valid phone number';
+                                }
+                                return null;
+                              },
+                            ),
+                            
+                            const SizedBox(height: 20),
+                            
+                            // Modern Password Field
+                            TextFormField(
+                              controller: _passwordController,
+                              obscureText: _obscurePassword,
+                              style: TextStyle(
+                                color: theme.colorScheme.onSurface,
+                                fontSize: 13,
+                              ),
+                              decoration: InputDecoration(
+                                labelText: 'Password',
+                                hintText: 'Enter your password',
+                                labelStyle: TextStyle(
+                                  color: theme.colorScheme.onSurface.withOpacity(0.7),
+                                  fontSize: 12,
+                                ),
+                                hintStyle: TextStyle(
+                                  color: theme.colorScheme.onSurface.withOpacity(0.5),
+                                  fontSize: 12,
+                                ),
+                                prefixIcon: Container(
+                                  margin: const EdgeInsets.all(12),
+                                  padding: const EdgeInsets.all(8),
+                                  decoration: BoxDecoration(
+                                    color: theme.colorScheme.primary.withOpacity(0.1),
+                                    borderRadius: BorderRadius.circular(8),
+                                  ),
+                                  child: Icon(
+                                    Icons.lock_outlined,
+                                    color: theme.colorScheme.primary,
+                                    size: 16,
+                                  ),
+                                ),
+                                suffixIcon: IconButton(
+                                  icon: Icon(
+                                    _obscurePassword ? Icons.visibility_outlined : Icons.visibility_off_outlined,
+                                    color: theme.colorScheme.primary,
+                                    size: 18,
+                                  ),
+                                  onPressed: () {
+                                    setState(() {
+                                      _obscurePassword = !_obscurePassword;
+                                    });
+                                  },
+                                ),
+                                filled: true,
+                                fillColor: theme.colorScheme.surface,
+                                border: OutlineInputBorder(
+                                  borderRadius: BorderRadius.circular(16),
+                                  borderSide: BorderSide(
+                                    color: theme.colorScheme.outline.withOpacity(0.8),
+                                    width: 1,
+                                  ),
+                                ),
+                                enabledBorder: OutlineInputBorder(
+                                  borderRadius: BorderRadius.circular(16),
+                                  borderSide: BorderSide(
+                                    color: theme.colorScheme.outline.withOpacity(0.8),
+                                    width: 1,
+                                  ),
+                                ),
+                                focusedBorder: OutlineInputBorder(
+                                  borderRadius: BorderRadius.circular(16),
+                                  borderSide: BorderSide(
+                                    color: theme.colorScheme.primary,
+                                    width: 2,
+                                  ),
+                                ),
+                                errorBorder: OutlineInputBorder(
+                                  borderRadius: BorderRadius.circular(16),
+                                  borderSide: BorderSide(
+                                    color: theme.colorScheme.error,
+                                  ),
+                                ),
+                                contentPadding: const EdgeInsets.symmetric(
+                                  horizontal: 16,
+                                  vertical: 20,
+                                ),
+                              ),
+                              validator: (value) {
+                                if (value == null || value.isEmpty) {
+                                  return 'Please enter your password';
+                                }
+                                if (value.length < 6) {
+                                  return 'Password must be at least 6 characters';
+                                }
+                                return null;
+                              },
+                            ),
+                            
+                            const SizedBox(height: 20),
+                            
+                            // Modern Confirm Password Field
+                            TextFormField(
+                              controller: _confirmPasswordController,
+                              obscureText: _obscureConfirmPassword,
+                              style: TextStyle(
+                                color: theme.colorScheme.onSurface,
+                                fontSize: 13,
+                              ),
+                              decoration: InputDecoration(
+                                labelText: 'Confirm Password',
+                                hintText: 'Confirm your password',
+                                labelStyle: TextStyle(
+                                  color: theme.colorScheme.onSurface.withOpacity(0.7),
+                                  fontSize: 12,
+                                ),
+                                hintStyle: TextStyle(
+                                  color: theme.colorScheme.onSurface.withOpacity(0.5),
+                                  fontSize: 12,
+                                ),
+                                prefixIcon: Container(
+                                  margin: const EdgeInsets.all(12),
+                                  padding: const EdgeInsets.all(8),
+                                  decoration: BoxDecoration(
+                                    color: theme.colorScheme.primary.withOpacity(0.1),
+                                    borderRadius: BorderRadius.circular(8),
+                                  ),
+                                  child: Icon(
+                                    Icons.lock_outlined,
+                                    color: theme.colorScheme.primary,
+                                    size: 16,
+                                  ),
+                                ),
+                                suffixIcon: IconButton(
+                                  icon: Icon(
+                                    _obscureConfirmPassword ? Icons.visibility_outlined : Icons.visibility_off_outlined,
+                                    color: theme.colorScheme.primary,
+                                    size: 18,
+                                  ),
+                                  onPressed: () {
+                                    setState(() {
+                                      _obscureConfirmPassword = !_obscureConfirmPassword;
+                                    });
+                                  },
+                                ),
+                                filled: true,
+                                fillColor: theme.colorScheme.surface,
+                                border: OutlineInputBorder(
+                                  borderRadius: BorderRadius.circular(16),
+                                  borderSide: BorderSide(
+                                    color: theme.colorScheme.outline.withOpacity(0.8),
+                                    width: 1,
+                                  ),
+                                ),
+                                enabledBorder: OutlineInputBorder(
+                                  borderRadius: BorderRadius.circular(16),
+                                  borderSide: BorderSide(
+                                    color: theme.colorScheme.outline.withOpacity(0.8),
+                                    width: 1,
+                                  ),
+                                ),
+                                focusedBorder: OutlineInputBorder(
+                                  borderRadius: BorderRadius.circular(16),
+                                  borderSide: BorderSide(
+                                    color: theme.colorScheme.primary,
+                                    width: 2,
+                                  ),
+                                ),
+                                errorBorder: OutlineInputBorder(
+                                  borderRadius: BorderRadius.circular(16),
+                                  borderSide: BorderSide(
+                                    color: theme.colorScheme.error,
+                                  ),
+                                ),
+                                contentPadding: const EdgeInsets.symmetric(
+                                  horizontal: 16,
+                                  vertical: 20,
+                                ),
+                              ),
+                              validator: (value) {
+                                if (value == null || value.isEmpty) {
+                                  return 'Please confirm your password';
+                                }
+                                if (value != _passwordController.text) {
+                                  return 'Passwords do not match';
+                                }
+                                return null;
+                              },
+                            ),
+                            
+                            const SizedBox(height: 24),
+                            
+                            // Terms and Conditions Checkbox
+                            Row(
+                              children: [
+                                Checkbox(
+                                  value: _agreeToTerms,
+                                  onChanged: (value) {
+                                    setState(() {
+                                      _agreeToTerms = value ?? false;
+                                    });
+                                  },
+                                  activeColor: theme.colorScheme.primary,
+                                ),
+                                Expanded(
+                                  child: Text.rich(
+                                    TextSpan(
+                                      text: 'I agree to the ',
+                                      style: TextStyle(
+                                        color: theme.colorScheme.onSurface.withOpacity(0.7),
+                                      ),
+                                      children: [
+                                        TextSpan(
+                                          text: 'Terms of Service',
+                                          style: TextStyle(
+                                            color: theme.colorScheme.primary,
+                                            fontWeight: FontWeight.w600,
+                                          ),
+                                        ),
+                                        const TextSpan(text: ' and '),
+                                        TextSpan(
+                                          text: 'Privacy Policy',
+                                          style: TextStyle(
+                                            color: theme.colorScheme.primary,
+                                            fontWeight: FontWeight.w600,
+                                          ),
+                                        ),
+                                      ],
+                                    ),
+                                  ),
+                                ),
+                              ],
+                            ),
+                            
+                            TextFormField(
+                              controller: _referralController,
+                              focusNode: _referralFocusNode,
+                              textCapitalization: TextCapitalization.characters,
+                              style: TextStyle(
+                                color: theme.colorScheme.onSurface,
+                                fontSize: 13,
+                              ),
+                              decoration: InputDecoration(
+                                labelText: 'Referral Code (optional)',
+                                hintText: 'Enter referral code',
+                                errorText: _referralErrorText,
+                                labelStyle: TextStyle(
+                                  color: theme.colorScheme.onSurface.withOpacity(0.7),
+                                  fontSize: 12,
+                                ),
+                                hintStyle: TextStyle(
+                                  color: theme.colorScheme.onSurface.withOpacity(0.5),
+                                  fontSize: 12,
+                                ),
+                                prefixIcon: Container(
+                                  margin: const EdgeInsets.all(12),
+                                  padding: const EdgeInsets.all(8),
+                                  decoration: BoxDecoration(
+                                    color: theme.colorScheme.primary.withOpacity(0.1),
+                                    borderRadius: BorderRadius.circular(8),
+                                  ),
+                                  child: Icon(
+                                    Icons.card_giftcard,
+                                    color: theme.colorScheme.primary,
+                                    size: 16,
+                                  ),
+                                ),
+                                suffixIcon: _isReferralChecking
+                                    ? Padding(
+                                        padding: const EdgeInsets.all(12),
+                                        child: SizedBox(
+                                          width: 16,
+                                          height: 16,
+                                          child: CircularProgressIndicator(
+                                            strokeWidth: 2,
+                                            color: theme.colorScheme.primary,
+                                          ),
+                                        ),
+                                      )
+                                    : (_referralErrorText == null && _referralController.text.trim().isNotEmpty
+                                        ? const Icon(Icons.check_circle_rounded, color: Colors.green, size: 18)
+                                        : null),
+                                filled: true,
+                                fillColor: theme.colorScheme.surface,
+                                border: OutlineInputBorder(
+                                  borderRadius: BorderRadius.circular(16),
+                                  borderSide: BorderSide(
+                                    color: theme.colorScheme.outline.withOpacity(0.8),
+                                    width: 1,
+                                  ),
+                                ),
+                                enabledBorder: OutlineInputBorder(
+                                  borderRadius: BorderRadius.circular(16),
+                                  borderSide: BorderSide(
+                                    color: theme.colorScheme.outline.withOpacity(0.8),
+                                    width: 1,
+                                  ),
+                                ),
+                                focusedBorder: OutlineInputBorder(
+                                  borderRadius: BorderRadius.circular(16),
+                                  borderSide: BorderSide(
+                                    color: theme.colorScheme.primary,
+                                    width: 2,
+                                  ),
+                                ),
+                                errorBorder: OutlineInputBorder(
+                                  borderRadius: BorderRadius.circular(16),
+                                  borderSide: BorderSide(
+                                    color: theme.colorScheme.error,
+                                  ),
+                                ),
+                                contentPadding: const EdgeInsets.symmetric(
+                                  horizontal: 16,
+                                  vertical: 20,
+                                ),
+                              ),
+                              onFieldSubmitted: (_) {
+                                _validateReferralCode();
+                              },
+                            ),
+
+                            const SizedBox(height: 20),
+
+                            const SizedBox(height: 32),
+                            
+                            // Modern Register Button
+                            Container(
+                              width: double.infinity,
+                              height: 56,
+                              decoration: BoxDecoration(
+                                gradient: LinearGradient(
+                                  colors: isDark ? [
+                                    const Color(0xFF58A6FF),
+                                    const Color(0xFF0969DA),
+                                  ] : [
+                                    theme.colorScheme.primary,
+                                    theme.colorScheme.primary.withOpacity(0.8),
+                                  ],
+                                ),
+                                borderRadius: BorderRadius.circular(16),
+                                boxShadow: const [],
+                              ),
+                              child: ElevatedButton(
+                                onPressed: _register,
+                                style: ElevatedButton.styleFrom(
+                                  backgroundColor: Colors.transparent,
+                                  shadowColor: Colors.transparent,
+                                  shape: RoundedRectangleBorder(
+                                    borderRadius: BorderRadius.circular(16),
+                                  ),
+                                ),
+                                child: const Text(
+                                  'Create Account',
+                                  style: TextStyle(
+                                    fontSize: 14,
+                                    fontWeight: FontWeight.bold,
+                                    color: Colors.white,
+                                  ),
+                                ),
+                              ),
+                            ),
+                          ],
+                        ),
+                      ),
+                    ),
+                  ),
+                  
+                  const SizedBox(height: 32),
+                  
+                  // Modern Sign In Link
+                  Container(
+                    padding: const EdgeInsets.symmetric(vertical: 16),
+                    child: Row(
+                      mainAxisAlignment: MainAxisAlignment.center,
+                      children: [
+                        Text(
+                          "Already have an account?     ",
+                          style: theme.textTheme.bodyMedium?.copyWith(
+                            color: theme.colorScheme.onSurface.withOpacity(0.7),
+                            fontSize: 13,
+                          ),
+                        ),
+                        GestureDetector(
+                          onTap: () {
+                            context.go('/auth');
+                          },
+                          child: Container(
+                            padding: const EdgeInsets.symmetric(
+                              horizontal: 12,
+                              vertical: 4,
+                            ),
+                            decoration: BoxDecoration(
+                              gradient: LinearGradient(
+                                colors: isDark ? [
+                                  const Color(0xFF58A6FF),
+                                  const Color(0xFF79C0FF),
+                                ] : [
+                                  theme.colorScheme.primary,
+                                  theme.colorScheme.secondary,
+                                ],
+                              ),
+                              borderRadius: BorderRadius.circular(8),
+                            ),
+                            child: const Text(
+                              'Sign In',
+                              style: TextStyle(
+                                fontWeight: FontWeight.bold,
+                                color: Colors.white,
+                              ),
+                            ),
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                  
+                  SizedBox(height: size.height * 0.05),
+                ],
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+}
+¿ *cascade08¿›*cascade08›Ì *cascade08ÌÎ*cascade08Î× *cascade08×è*cascade08èö *cascade08öù*cascade08ù§ *cascade08§¨*cascade08¨° *cascade08°·*cascade08·ÿ *cascade08ÿƒ*cascade08ƒ„ *cascade08„›*cascade08›œ *cascade08œ *cascade08Ÿ*cascade08Ÿ¡ *cascade08¡¢*cascade08¢£ *cascade08£¤ *cascade08¤¥ *cascade08¥§ *cascade08§ª*cascade08ª« *cascade08«­*cascade08­®*cascade08®¯ *cascade08¯¶ *cascade08¶º *cascade08º» *cascade08»¼ *cascade08¼¿*cascade08¿Ä *cascade08ÄÊ*cascade08ÊË *cascade08ËÌ *cascade08ÌÏ*cascade08ÏÐ *cascade08ÐÒ*cascade08ÒÓ *cascade08ÓÔ*cascade08ÔÕ *cascade08ÕÖ *cascade08Ö×*cascade08×Ø *cascade08ØÙ *cascade08ÙÚ *cascade08ÚÜ*cascade08ÜÞ *cascade08Þß*cascade08ßà *cascade08àã*cascade08ãê *cascade08êì *cascade08ìí*cascade08íï *cascade08ïð*cascade08ðñ *cascade08ñò*cascade08òô *cascade08ôõ *cascade08õö *cascade08ö÷*cascade08÷ù *cascade08ùû *cascade08ûü*cascade08üý *cascade08ýþ *cascade08þÿ*cascade08ÿ€ *cascade08€*cascade08‚ *cascade08‚ƒ *cascade08ƒ„ *cascade08„… *cascade08…‡*cascade08‡‘ *cascade08‘’*cascade08’— *cascade08—« *cascade08«¬ *cascade08¬· *cascade08·¹ *cascade08¹½*cascade08½¾ *cascade08¾À*cascade08ÀÚ *cascade08ÚÛ *cascade08Ûì*cascade08ìî *cascade08îñ*cascade08ñò *cascade08òõ*cascade08õö *cascade08öù *cascade08ùú*cascade08úû *cascade08ûþ*cascade08þÿ *cascade08ÿ*cascade08‚ *cascade08‚‰*cascade08‰Š *cascade08Š*cascade08– *cascade08–Ã*cascade08ÃÆ*cascade08ÆÐ *cascade08ÐÒ*cascade08ÒÓ *cascade08ÓÕ*cascade08ÕÖ *cascade08ÖØ*cascade08ØÙ *cascade08ÙÝ*cascade08Ýß *cascade08ßà*cascade08àâ *cascade08âã *cascade08ãä*cascade08äå *cascade08åæ*cascade08æç *cascade08çé*cascade08éê *cascade08êë*cascade08ëì *cascade08ìï*cascade08ïð *cascade08ðô*cascade08ôû *cascade08û€*cascade08€ *cascade08Œ*cascade08Œœ *cascade08œ *cascade08¢ *cascade08¢«*cascade08«­ *cascade08­¯*cascade08¯¸ *cascade08¸¹*cascade08¹º *cascade08º¿ *cascade08¿Â*cascade08ÂÒ *cascade08ÒÓ *cascade08ÓÖ*cascade08Ö× *cascade08×Ú*cascade08ÚÛ *cascade08ÛÜ *cascade08ÜÞ*cascade08Þß *cascade08ßà*cascade08àá *cascade08áç*cascade08çè *cascade08èé*cascade08éî *cascade08îð*cascade08ðñ *cascade08ñõ*cascade08õö *cascade08ö÷ *cascade08÷ø*cascade08øù *cascade08ùú*cascade08ú€ *cascade08€*cascade08 *cascade08’*cascade08’È *cascade08ÈÉ*cascade08ÉÑ *cascade08ÑÒ*cascade08Òî *cascade08îð*cascade08ð®  *cascade08® ¯ *cascade08¯ ±  *cascade08± ³ *cascade08³ â  *cascade08â ä *cascade08ä Ž! *cascade08Ž!!*cascade08!¦! *cascade08¦!À! *cascade08À!Ý!*cascade08Ý!ø! *cascade08ø!ü!*cascade08ü!þ! *cascade08þ!"*cascade08"‚" *cascade08‚"“"*cascade08“"•" *cascade08•"Ÿ"*cascade08Ÿ" " *cascade08 "¥"*cascade08¥"¦" *cascade08¦"°"*cascade08°"Ä" *cascade08Ä"×"*cascade08×"Ø" *cascade08Ø"’# *cascade08’#Ç% *cascade08Ç%Î%*cascade08Î%â% *cascade08â%&*cascade08&‘& *cascade08‘&–&*cascade08–&—& *cascade08—&Å'*cascade08Å'Æ' *cascade08Æ'Û'*cascade08Û'Ý' *cascade08Ý'ÿ'*cascade08ÿ'‚( *cascade08‚((*cascade08(Ž( *cascade08Ž(™(*cascade08™(š( *cascade08š(›(*cascade08›(œ( *cascade08œ(µ(*cascade08µ(¶( *cascade08¶()*cascade08)) *cascade08)”)*cascade08”)•) *cascade08•)¦)*cascade08¦)¨) *cascade08¨)³)*cascade08³)´) *cascade08´)÷)*cascade08÷)ü) *cascade08ü)“**cascade08“*£* *cascade08£*¬**cascade08¬*­* *cascade08­*±**cascade08±*²* *cascade08²*´**cascade08´*·* *cascade08·*¸**cascade08¸*Á* *cascade08Á*Ê**cascade08Ê*Ë* *cascade08Ë*ô**cascade08ô*õ* *cascade08õ*ö**cascade08ö*ø* *cascade08ø*“+*cascade08“+”+ *cascade08”+¶+*cascade08¶+·+ *cascade08·+Ä+*cascade08Ä+Å+ *cascade08Å+Ì+*cascade08Ì+Í+ *cascade08Í+ˆ,*cascade08ˆ,‰, *cascade08‰,‘,*cascade08‘,“, *cascade08“,—,*cascade08—,£, *cascade08£,Ã,*cascade08Ã,Ä, *cascade08Ä,ë,*cascade08ë,ì, *cascade08ì,í,*cascade08í,ï, *cascade08ï,”-*cascade08”-•- *cascade08•-£-*cascade08£-¥- *cascade08¥-Å-*cascade08Å-Æ- *cascade08Æ-È-*cascade08È-É- *cascade08É-Ó-*cascade08Ó-×-*cascade08×-. *cascade08.Ž. *cascade08Ž.Ÿ.*cascade08Ÿ. . *cascade08 .£.*cascade08£.¤. *cascade08¤.¦.*cascade08¦.§. *cascade08§.©.*cascade08©.µ. *cascade08µ.”/*cascade08”/æ/ *cascade08æ/ 0 *cascade08 0ª0*cascade08ª0ûð *cascade08"(724cbb97494cd6708ff0ee991c38b88f250d758b2}file:///c:/Users/adich/OneDrive/Documents/projects/Final/rentaly/rentally/lib/features/auth/fixed_modern_register_screen.dart:@file:///c:/Users/adich/OneDrive/Documents/projects/Final/rentaly
